@@ -29,6 +29,8 @@ def theme(root):
     style.configure("Accent.TButton", background="#a875f6", foreground="#170c26", font=(FONT, 10, "bold"))
     style.map("Accent.TButton", background=[("disabled", PANEL), ("pressed", "#c29afc"), ("active", "#bf9aff")],
               foreground=[("disabled", "#858090"), ("!disabled", "#170c26")])
+    style.configure("Checking.TButton", font=(FONT, 10, "bold"))
+    style.map("Checking.TButton", background=[("disabled", SELECT)], foreground=[("disabled", TEXT)])
     style.configure("TEntry", padding=8, insertcolor=TEXT, fieldbackground=BG)
     style.configure("TCheckbutton", background=PANEL, foreground=TEXT, padding=(0, 2))
     style.map("TCheckbutton", background=[("active", PANEL)],

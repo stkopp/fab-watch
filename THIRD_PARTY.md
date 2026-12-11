@@ -15,6 +15,11 @@ PyInstaller license/copying documents and project notices into the installed
 `_internal/licenses/` directory. Python's bundled notice includes notices for
 standard-library components. Any licenses collected by PyInstaller are retained.
 
+The Android APK includes the project license and notices for AndroidX, Kotlin,
+Kotlin Coroutines, and desugared OpenJDK libraries in `assets/licenses/`.
+The desugared library notice links to the upstream 2.1.5 source and the build
+instructions.
+
 References:
 
 - https://docs.python.org/3/license.html

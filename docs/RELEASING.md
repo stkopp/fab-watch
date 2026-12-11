@@ -27,6 +27,13 @@ then does a separate job publish the setup and SHA256SUMS.txt using the matching
 release notes. Untrusted PR jobs have read-only permissions and cannot publish.
 Actions are pinned to commit hashes; Dependabot proposes updates monthly.
 
+For a release with Android assets, build the APK from the same source revision
+using the Android guide. Run the instrumentation suite and verify the APK
+signature. Use the same certificate as the previous public Android APK to
+allow in-place updates. Attach the tested APK and `SHA256SUMS-Android.txt` to the
+Windows release for that tag. Keep the signing key out of the repository and
+release assets.
+
 The updater accepts numeric `vMAJOR.MINOR.PATCH` releases with a matching
 `FabWatchSetup-<version>-x64.exe` asset and GitHub's SHA-256 digest. It ignores
 prereleases and never installs automatically. Keep release assets immutable after

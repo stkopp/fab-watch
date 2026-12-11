@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS incidents (id TEXT PRIMARY KEY, value TEXT NOT NULL,
     streak INTEGER NOT NULL, state TEXT NOT NULL, active INTEGER NOT NULL);
 """
 
+HISTORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS retired_events (id TEXT PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS events_by_date ON events(created DESC,id DESC);
+"""
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
@@ -61,6 +66,7 @@ def exclusive(root, name="run.lock"):
 
 class Store:
     def __init__(self, path, create=False):
+        self.path = path
         if path.exists() and (path.stat().st_size < 100 or not path.is_file()):
             raise sqlite3.DatabaseError("Existing database is empty or damaged")
         if not create and not path.is_file():
@@ -77,6 +83,7 @@ class Store:
                 raise sqlite3.DatabaseError("Database quick_check failed")
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=FULL")
+            self.db.executescript(HISTORY_SCHEMA)
         except BaseException:
             self.db.close()
             raise
@@ -106,11 +113,44 @@ class Store:
             self.set_source(scope, stage, checkpoint)
 
     def event(self, event_id, payload):
-        self.db.execute("INSERT OR IGNORE INTO events VALUES (?,?,?,?,?,?)",
+        self.db.execute("INSERT OR IGNORE INTO events SELECT ?,?,?,?,?,? "
+                        "WHERE NOT EXISTS (SELECT 1 FROM retired_events WHERE id=?)",
                         (event_id, encode(payload), payload.get("detected_at") or now(),
-                         payload.get("acknowledged_at"), bool(payload.get("silent")), payload.get("resolved_at")))
+                         payload.get("acknowledged_at"), bool(payload.get("silent")), payload.get("resolved_at"), event_id))
 
-    def records(self, pending=False, limit=None, kind=None, reminders=False):
+    def expire_tests(self, clock):
+        with self.db:
+            condition = "json_extract(value,'$.test')=1 AND coalesce(json_extract(value,'$.expires_at'),0)<=?"
+            self.db.execute(f"DELETE FROM meta WHERE key IN ("
+                            f"SELECT prefix || id FROM events CROSS JOIN "
+                            f"(SELECT 'notice:' AS prefix UNION ALL SELECT 'snooze:' UNION ALL "
+                            f"SELECT 'notice_retry:' UNION ALL SELECT 'test_toast:') "
+                            f"WHERE {condition})", (clock,))
+            self.db.execute(f"DELETE FROM events WHERE {condition}", (clock,))
+
+    def expired_toasts(self, clock):
+        return [row[0][-16:] for row in self.db.execute(
+            "SELECT id FROM events JOIN meta ON key='test_toast:' || id "
+            "WHERE json_extract(events.value,'$.expires_at')<=?", (clock,))]
+
+    def trim_history(self, keep):
+        if keep is None:
+            return
+        self.db.create_function("fab_pending", 4, lambda value, *state: needs_confirmation(json.loads(value), *state))
+        with self.db:
+            # Acquire the write lock before choosing the cutoff so collectors and acknowledgements agree.
+            self.db.execute("INSERT OR IGNORE INTO retired_events SELECT id FROM events WHERE 0")
+            self.db.execute(
+                "INSERT OR IGNORE INTO retired_events SELECT id FROM events "
+                "WHERE NOT fab_pending(value,accepted,silent,resolved) "
+                "ORDER BY julianday(coalesce(json_extract(value,'$.created_at'), "
+                "json_extract(value,'$.review.createdAt'),created)) DESC,created DESC,id DESC LIMIT -1 OFFSET ?", (keep,))
+            self.db.execute("DELETE FROM meta WHERE key IN ("
+                            "SELECT prefix || retired_events.id FROM retired_events JOIN events USING(id) CROSS JOIN "
+                            "(SELECT 'notice:' AS prefix UNION ALL SELECT 'snooze:' UNION ALL SELECT 'notice_retry:'))")
+            self.db.execute("DELETE FROM events WHERE id IN (SELECT id FROM retired_events)")
+
+    def records(self, pending=False, limit=None, kind=None, reminders=False, event_id=None):
         sql = "SELECT * FROM events"
         filters, parameters = [], []
         if pending:
@@ -122,9 +162,12 @@ class Store:
         if kind is not None:
             filters.append("json_extract(value,'$.kind')=?")
             parameters.append(kind)
+        if event_id is not None:
+            filters.append("id=?")
+            parameters.append(event_id)
         if filters:
             sql += " WHERE " + " AND ".join(filters)
-        sql += " ORDER BY created " + ("ASC" if pending or reminders else "DESC")
+        sql += " ORDER BY " + ("created ASC,rowid ASC" if pending or reminders else "created DESC,id DESC")
         if limit is not None:
             sql += f" LIMIT {int(limit)}"
         for row in self.db.execute(sql, parameters):

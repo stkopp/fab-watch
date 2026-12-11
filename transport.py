@@ -36,9 +36,10 @@ def now():
 
 
 class SourceError(Exception):
-    def __init__(self, category, message, status=None, shape=None):
+    def __init__(self, category, message, status=None, shape=None, *, attempted=True):
         super().__init__(message)
         self.category, self.status, self.shape = category, status, shape
+        self.attempted = attempted
 
 
 def validate_url(url):
@@ -95,7 +96,7 @@ def fetch(url):
     if unavailable is not None and host in unavailable:
         raise SourceError("connection", NETWORK_MESSAGE)
     if cooldown.get(host, 0) > time.time():
-        raise SourceError("rate_limit", "Waiting for Retry-After", 429)
+        raise SourceError("rate_limit", "Waiting for Retry-After", 429, attempted=False)
     for attempt in range(3):
         try:
             req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json",

@@ -1,5 +1,131 @@
 # Source handoff
 
+## Windows 1.6.0 / Android 0.3.0 — 2026-12-11
+
+Compatibility checks read the public Unreal Engine format card endpoint for
+listings that advertise that format. The current target comes from the stable
+release checkpoint. Matching uses major and minor versions. Unknown or empty
+compatibility data cannot generate a missing-support reminder. Global and
+per-product exclusions are stored per seller, independently of activity history.
+Bundles use the versions shared by their known UE listings. A missing member
+checkpoint leaves the bundle's compatibility unknown.
+Windows uses its existing reminder task. Android uses the reminder worker,
+an in-app popup, and a separate Android notification channel for background use.
+
+### Planned follow-ups
+
+- Look for version metadata on Fab's Blender and Unity formats and suitable
+  authoritative release feeds. Add separate tracking when the sources support it.
+- Profile source checks on both platforms. Look for redundant requests, use
+  conditional requests where supported, and measure check time and Android
+  battery use before changing concurrency.
+- Let Unreal Engine check promptly when either app opens, even if the Fab
+  catalog is slow. Review the startup freshness rule and keep duplicate
+  requests bounded.
+
+## Windows 1.5.2 — 2026-12-01
+
+Source errors remain in check status immediately. An alert or newly queued
+opt-in GitHub report requires three consecutive checks of the same failing
+source. Fab can run up to two quick rechecks on the existing five-minute
+Engine task. A successful pass clears the streak and the pending retry.
+Rate-limit cooldown skips do not increment the streak.
+
+## Android 0.2.2 — 2026-12-01
+
+The Android app uses one in-process collection path for startup and **Check
+now**, sharing its lock with background workers. Checking reflects active work
+with a monotonic deadline. WorkManager re-registers the periodic schedule on
+cold launch, boot, updates and return from background settings. A one-time
+Background setup guide links to Android app and battery settings.
+
+## Windows 1.5.1 / Android 0.2.1 — 2026-11-30
+
+Opening or reopening the app now requests an automatic Fab check while the
+platform's automatic/startup setting is enabled. A one-minute seller guard
+avoids duplicating recent work. Engine scans still respect their own deadlines.
+
+Android records the last attempted source check separately from the last
+success. Failed connections leave the source due for the next periodic
+opportunity and retain its checkpoint. The new scheduler drops the old
+requests that could remain in exponential backoff through a long outage.
+
+## Windows 1.5.0 / Android 0.2.0 — 2026-11-29
+
+Both apps schedule local review, discussion and Engine test events using their
+normal delivery paths. Delay, lifetime and default snooze are configurable.
+Expiration removes tests independently of the real feed's read state.
+Windows tests remain in the dedicated test database and scheduler task.
+Android tests use the local-test scope and a network-independent reminder worker.
+
+The activity UI reads bounded SQL pages. Windows defaults to numbered pages.
+Android defaults to scroll loading with a three-page cache and recycled list
+rows. The default retention keeps 50 read or historical items per active
+seller history and per Engine history. Deleted IDs remain recorded for
+deduplication. Windows schema 1 gains two additive objects. Android schema 2
+migrates existing state and classifies previous author replies from persisted
+forum owner names when available. Seller posts remain silent and can be shown
+using the activity setting.
+
+## Android 0.1.0 test build — 2026-11-29
+
+The [Android module](../android/README.md) has a separate debug APK. It polls
+Fab listings and Epic forum announcements using WorkManager. It keeps local
+history and supports Android notifications, mark as read and snooze. The Fab
+catalog, review and discussion baselines and a synthetic notification were
+verified on an Android 16 handset. On an API 36 emulator, an overdue Engine
+check completed after Doze and network reconnection with the launcher in
+the foreground. A second overdue check also completed in the background
+after reboot and reconnection. Both tests used accelerated emulator
+scenarios. The physical handset was used for live collection and Android
+notification actions.
+
+## Planned features — 2026-11-28
+
+### Fab Watch for Android
+
+Build an Android version that checks sources on the phone and shows Android
+notifications. Preserve the existing rules for detecting new items, tracking
+unread activity, opening the source, and snoozing reminders.
+
+Schedule checks with WorkManager and require a network connection. A check
+that becomes due during sleep or while offline should run automatically when
+Android allows background work and connectivity returns, even if Fab Watch
+stays closed. Restore the schedule after a device reboot. Display the last
+successful check and preserve its checkpoint across offline periods. Android
+controls the exact launch time, so a wake-up or network reconnection can be
+followed by a delay.
+
+Verify overnight idle with the screen off, network reconnection, and reboot.
+In each case, leave Fab Watch closed and verify that a due check resumes and
+notifies only for new activity.
+
+### YouTube comment monitoring
+
+Add YouTube as a source for the user's own channel. Keep a persistent tracking
+switch for each video and expose it in the video list.
+
+When Fab Watch discovers a newly published video, enable comment tracking
+immediately and show the usual pop-up. Include the video title, a link to the
+video, and a tracking switch initially set to **On**. **Mark as read** marks
+only the discovery notification as read. The user can switch tracking **Off**
+in that same pop-up or change it later in the video list.
+
+Provide independently configurable notifications for:
+
+- New top-level comment threads.
+- New activity in threads where the channel owner has not commented.
+- New activity in threads where the channel owner has commented.
+- Direct replies to the channel owner.
+- New messages containing a question mark (`?`).
+
+Identify the channel owner by account ID so a display name change does not
+affect the filters. A comment can match several enabled filters and should
+generate only one notification. Keep video discovery state, per-video tracking
+preferences, and notification read state separate so rechecks and restarts
+preserve each choice. Verify automatic tracking before acknowledgement,
+disabling tracking in either view, and each filter with sample threads.
+
 ## 1.4.1 — 2026-11-23
 
 Failed connections are visible in the check status. They do not create unread

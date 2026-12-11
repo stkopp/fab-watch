@@ -2,12 +2,14 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from notification_policy import policies, LABELS, popout_layout
 from appearance import BG, TEXT, MUTED, FONT
+from runtime import HISTORY_DEFAULTS, validate_history
 
 MODES = {"Popout": "popout", "Windows notifications": "windows", "None": "none"}
 MINUTES = ("5", "10", "15", "30", "60", "120", "240", "720", "1440", "10080")
 
 
 def open_settings(parent, config, on_save):
+    config = {**HISTORY_DEFAULTS, **config}
     window = tk.Toplevel(parent)
     window.title("Notification settings")
     window.configure(bg=BG)
@@ -43,12 +45,22 @@ def open_settings(parent, config, on_save):
     layout = ttk.Combobox(frame, state="readonly", values=list(layouts), width=25)
     layout.set(next(name for name, value in layouts.items() if value == popout_layout(config)))
     layout.grid(row=8, column=1, columnspan=3, sticky="w")
+    timing = {}
+    for row, (key, title) in enumerate((
+            ("snooze_minutes", "Default snooze (min)"),
+            ("test_delay_minutes", "Test notification delay (min)"),
+            ("test_lifetime_minutes", "Remove test after (min)")), 9):
+        label(title, row, 0)
+        field = ttk.Entry(frame, width=17)
+        field.insert(0, str(config[key]))
+        field.grid(row=row, column=1, sticky="w")
+        timing[key] = field
     text = ("Check intervals control when new items are found. Repeat intervals apply to unread items.\n"
             "Use Mark as read to stop reminders. Once shows the item once.\n"
             "Choose None to mute a channel or stop checking an engine type.\n"
             "Enter an interval of 5–10080 minutes.")
     tk.Label(frame, text=text, bg=BG, fg=MUTED, justify="left", font=(FONT, 9)).grid(
-        row=9, column=0, columnspan=4, sticky="w", pady=(16, 12))
+        row=12, column=0, columnspan=4, sticky="w", pady=(16, 12))
     def save():
         try:
             values = {}
@@ -58,13 +70,15 @@ def open_settings(parent, config, on_save):
                 if check:
                     values[kind]["check"] = None if check.get() == "None" else int(check.get())
             validated = policies({"notifications": values})
+            durations = {key: int(field.get()) for key, field in timing.items()}
+            validate_history({**config, **durations})
         except (ValueError, KeyError) as exc:
             messagebox.showerror("Notification settings", str(exc), parent=window)
             return
-        on_save({"notifications": validated, "popout_layout": layouts[layout.get()]})
+        on_save({"notifications": validated, "popout_layout": layouts[layout.get()], **durations})
         window.destroy()
-    ttk.Button(frame, text="Save", style="Accent.TButton", command=save).grid(row=10, column=3, sticky="e")
-    ttk.Button(frame, text="Cancel", command=window.destroy).grid(row=10, column=2, sticky="e", padx=12)
+    ttk.Button(frame, text="Save", style="Accent.TButton", command=save).grid(row=13, column=3, sticky="e")
+    ttk.Button(frame, text="Cancel", command=window.destroy).grid(row=13, column=2, sticky="e", padx=12)
     window.update_idletasks()
     x = max(0, parent.winfo_rootx() + (parent.winfo_width() - window.winfo_reqwidth()) // 2)
     y = max(0, parent.winfo_rooty() + (parent.winfo_height() - window.winfo_reqheight()) // 2)

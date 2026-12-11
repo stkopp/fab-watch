@@ -9,6 +9,8 @@ from tkinter import ttk
 from urllib.parse import urlencode
 
 from appearance import ACCENT, BG, EDGE, FONT, MUTED, PANEL, TEXT
+import compatibility as compat
+from compatibility_window import CompatibilityPopup
 from storage import Store, exclusive, needs_confirmation
 from transport import SourceError, validate_url
 from notifications import PlainText, send, summary
@@ -18,6 +20,16 @@ from notification_policy import policies, due, remember, LABELS, snooze, ask_sno
 def awaiting_review(db):
     return [event for event in db.records(reminders=True) if needs_confirmation(
         event, event["acknowledged_at"], event["silent"], event["resolved_at"])]
+
+
+def expire_tests(db, clock):
+    tags = db.expired_toasts(clock)
+    if tags:
+        try:
+            send({"remove_tags": tags})
+        except (RuntimeError, OSError):
+            logging.exception("Could not remove expired test notifications from Windows")
+    db.expire_tests(clock)
 
 
 def rating_text(review):
@@ -44,10 +56,11 @@ def card_content(event):
 
 
 class ReviewWindow:
-    def __init__(self, root, db, is_active, config_provider=lambda: {}):
+    def __init__(self, root, db, is_active, config_provider=lambda: {}, compatibility_popup=None):
         self.root, self.is_active = root, is_active
         self.databases = db if callable(db) else lambda config: (db,)
         self.config_provider = config_provider
+        self.compatibility_popup = compatibility_popup
         self.shown = {}
         self.timer = None
         self.layout = None
@@ -111,7 +124,7 @@ class ReviewWindow:
 
         self.snooze_dialog = True
         try:
-            dialog = ask_snooze(self.root, apply)
+            dialog = ask_snooze(self.root, apply, self.config_provider().get("snooze_minutes", 30))
             self.root.wait_window(dialog)
         finally:
             self.snooze_dialog = False
@@ -132,6 +145,8 @@ class ReviewWindow:
         db, event_id = key
         try:
             db.confirm_review(event_id)
+            if not self.shown[key].get("test"):
+                db.trim_history(self.config_provider().get("history_limit", 50))
         except sqlite3.Error:
             logging.exception("Could not save acknowledgement")
             self.status.configure(text="Could not save. Try Mark as read again.")
@@ -157,7 +172,13 @@ class ReviewWindow:
         clock = time.time()
         eligible, pending = {}, []
         unread = False
-        for db in self.databases(config):
+        databases = self.databases(config)
+        popup = getattr(self, "compatibility_popup", None)
+        if popup:
+            popup.refresh(config, databases)
+        for db in databases:
+            if self.is_test_db(db):
+                expire_tests(db, clock)
             for event in awaiting_review(db):
                 policy = prefs[event["kind"]]
                 if policy["mode"] == "none":
@@ -167,13 +188,18 @@ class ReviewWindow:
                     self.deliver_windows(db, event, policy, clock)
                 else:
                     key = db, event["event_id"]
-                    if (db.meta("snooze:" + key[1], 0) or 0) <= clock:
+                    if (event.get("available_at", 0) <= clock < event.get("expires_at", float("inf"))
+                            and (db.meta("snooze:" + key[1], 0) or 0) <= clock):
                         eligible[key] = event
                         if key not in self.shown and due(db, event, policy, clock):
                             pending.append(key)
 
         if not unread:
-            self.root.destroy()
+            if popup and popup.window is not None:
+                self.shown.clear()
+                self.root.withdraw()
+            else:
+                self.root.destroy()
             return
 
         retained = {key: event for key, event in self.shown.items() if key in eligible}
@@ -206,16 +232,24 @@ class ReviewWindow:
         try:
             folder = Path(db.db.execute("PRAGMA database_list").fetchone()[2]).parent
             query = urlencode({"scope": folder.name, "event": key})
+            if event.get("expires_at"):
+                with db.db:
+                    db.set_meta("test_toast:" + key, True)
             send({"title": "Fab Watch | " + LABELS[event["kind"]],
                   "body": summary(event), "url": event.get("url"),
                   "snooze_url": "fabwatch://snooze?" + query,
                   "read_url": "fabwatch://read?" + query,
-                  "tag": key[:16]})
+                  "tag": key[-16:], "expires_at": event.get("expires_at"),
+                  "snooze_minutes": self.config_provider().get("snooze_minutes", 30)})
             remember(db, event, policy, clock)
         except Exception:
             logging.exception("Windows notification failed; will retry")
             with db.db:
                 db.set_meta("notice_retry:" + key, clock + 300)
+
+    @staticmethod
+    def is_test_db(db):
+        return Path(db.db.execute("PRAGMA database_list").fetchone()[2]).parent.name == "test-reviews"
 
     def render(self, events):
         position = self.canvas.yview()[0]
@@ -276,12 +310,23 @@ def run(data, is_active, theme):
                 return tuple(databases.values())
 
             try:
-                if not any(awaiting_review(db) for db in stores(rt.settings())):
-                    return 0
+                config = rt.settings()
+                current = stores(config)
+                if data is not None:
+                    for db in current:
+                        expire_tests(db, time.time())
+                if not any(awaiting_review(db) for db in current):
+                    engine = next((db for db in current if db.path.parent.name == "engine"), None)
+                    seller = next((db for db in current if db.path.parent.parent.name == "profiles"), None)
+                    version = compat.release(engine) if engine else ""
+                    if data is not None or not seller or not version or not (
+                            compat.due(seller, version, config, time.time()) and compat.missing(seller, version)):
+                        return 0
                 root = tk.Tk()
                 root.withdraw()
                 theme(root)
-                window = ReviewWindow(root, stores, is_active, rt.settings)
+                window = ReviewWindow(root, stores, is_active, rt.settings,
+                                      CompatibilityPopup(root) if data is None else None)
                 root.after(0, window.refresh)
                 root.mainloop()
                 return 0

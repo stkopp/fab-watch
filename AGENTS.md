@@ -35,8 +35,9 @@ respond to the user in their language.
    persist the last display and acknowledgement across process/Windows restarts.
 6. **Test review** uses the same reminder code, its own persistent database and
    scheduled task. Never replace it with a transient preview. It must work without
-   a seller, survive closing the main UI and stop only on manual acknowledgement.
-   Test data must never be posted to Fab or mixed into seller history.
+   a seller and survive closing the main UI. Test events use configurable delay
+   and expiry, with manual acknowledgement stopping repeats before expiry.
+   Test data must never be posted to Fab or stored in seller history.
 7. Default check interval is 60 minutes; configured intervals are preserved. Review
    reminder timing is configured independently in Notification settings. Source-error alerts are throttled.
 8. A new installation has no connected seller and an empty URL field. Updates retain
@@ -80,8 +81,9 @@ respond to the user in their language.
   docs synchronized so another agent can continue without this conversation.
 
 Auto check after PC launch defaults to true, migrates older settings, and controls
-only collector sign-in/catch-up triggers. Preserve interval checks, the schedule
-anchor and review reminder triggers when toggling it.
+collector sign-in/catch-up triggers and the check when the user opens the window.
+Preserve interval checks, the schedule anchor and review reminder triggers when
+toggling it. A window open and scheduled tick share the collection lock.
 
 Comments require confirmed_by_user_at to be considered read, even if accepted
 already records an old Windows toast receipt. Do not discard that receipt or

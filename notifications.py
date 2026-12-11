@@ -2,6 +2,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
@@ -10,6 +11,9 @@ from authors import own_message
 
 from storage import encode, identity
 from transport import is_connection_error, now, validate_url
+
+SOURCE_ERROR_THRESHOLD = 3
+SOURCE_ERROR_RETRY_SECONDS = 5 * 60
 
 
 class PlainText(HTMLParser):
@@ -54,19 +58,40 @@ def due(previous, hours=24):
     return (datetime.now(timezone.utc) - datetime.fromisoformat(previous)).total_seconds() >= hours * 3600
 
 
-def update_health(db, errors):
-    errors = [error for error in errors if not is_connection_error(error)]
-    health = [e for e in db.records(pending=True) if e["kind"] == "monitor_error"]
+def update_health(db, errors, *, quick_recheck=False):
+    # Each source contributes at most one failure per collection, even if several requests failed.
+    sources = {identity(error.get("stage"), error.get("url")): error
+               for error in errors if not is_connection_error(error)}
+    previous = db.meta("source_error_streaks", {})
+    streaks, confirmed = {}, []
+    retry = False
+    for key, error in sources.items():
+        streak = previous.get(key, 0)
+        if error.get("attempted", True):
+            streak = min(streak + 1, SOURCE_ERROR_THRESHOLD)
+        streaks[key] = streak
+        if streak >= SOURCE_ERROR_THRESHOLD:
+            confirmed.append(error)
+        elif error.get("category") != "rate_limit":
+            retry = True
+
+    rechecks = db.meta("source_error_rechecks", 0) + 1 if quick_recheck and retry else 0
+    retry_at = time.time() + SOURCE_ERROR_RETRY_SECONDS if retry and rechecks < SOURCE_ERROR_THRESHOLD - 1 else None
+    health = [event for event in db.records(kind="monitor_error") if not event["resolved_at"]]
     with db.db:
-        if errors and not health and due(db.meta("last_error_acknowledged_at")):
+        db.set_meta("source_error_streaks", streaks)
+        db.set_meta("source_error_rechecks", rechecks)
+        db.set_meta("source_error_retry_at", retry_at)
+        if confirmed and not health and due(db.meta("last_error_acknowledged_at")):
             stamp = now()
-            db.event(identity("health", stamp), {"kind": "monitor_error", "errors": errors, "detected_at": stamp})
-        elif health:
-            for e in health:
-                if errors:
-                    db.db.execute("UPDATE events SET value=? WHERE id=?", (encode({**e, "errors": errors}), e["event_id"]))
-                else:
-                    db.db.execute("UPDATE events SET resolved=? WHERE id=?", (now(), e["event_id"]))
+            db.event(identity("health", stamp), {"kind": "monitor_error", "errors": confirmed, "detected_at": stamp})
+        for event in health:
+            if confirmed:
+                db.db.execute("UPDATE events SET value=? WHERE id=?",
+                              (encode({**event, "errors": confirmed}), event["event_id"]))
+            else:
+                db.db.execute("UPDATE events SET resolved=? WHERE id=?", (now(), event["event_id"]))
+    return confirmed
 
 
 def send(payload):

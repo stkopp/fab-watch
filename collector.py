@@ -4,6 +4,7 @@ from datetime import datetime
 
 import sources
 import transport
+import compatibility
 from authors import own_message
 from storage import encode, identity
 from transport import SourceError, now
@@ -20,6 +21,8 @@ def source_attempt(errors, stage, url, last_success=None):
         errors.append({"stage": stage, "url": url, "category": exc.category,
                        "message": str(exc), "status": exc.status, "shape": exc.shape,
                        "last_success": last_success})
+        if not exc.attempted:
+            errors[-1]["attempted"] = False
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
         # Only parsing failures raised inside a source attempt are classified here.
         message = str(exc) if isinstance(exc, (KeyError, ValueError)) else type(exc).__name__
@@ -41,7 +44,7 @@ def historical(stamp, start):
 
 
 @transport.connection_scope()
-def collect(db, seller):
+def collect(db, seller, *, check_compatibility=True):
     errors = []
     transport.cooldown = db.meta("cooldown", {})
     active = None
@@ -56,6 +59,7 @@ def collect(db, seller):
     products = db.products()
     active_ids = set(db.meta("active_product_ids", list(products)))
     review_checks = forum_checks = 0
+    bundle_members = {}
     for uid, product in products.items():
         if uid not in active_ids:
             continue
@@ -73,6 +77,11 @@ def collect(db, seller):
         if detail is not None:
             with db.db:
                 db.set_source(uid, "detail", detail)
+        if check_compatibility:
+            if product["kind"] == "bundles":
+                bundle_members[uid] = data.get("bundledListings") if detail is not None else None
+            else:
+                refresh_compatibility(db, uid, url, data if detail is not None else None, errors)
         previous = db.source(uid, "reviews") or {}
         latest = None
         with source_attempt(errors, "reviews", f"{FAB}/i/store/listings/{uid}/reviews",
@@ -99,6 +108,8 @@ def collect(db, seller):
             forum_checks += 1
 
     with db.db:
+        for uid, members in bundle_members.items():
+            db.set_source(uid, "compatibility", compatibility.bundle_snapshot(db, members, active_ids))
         db.set_meta("cooldown", transport.cooldown)
         db.set_meta("last_run_at", now())
         db.set_meta("last_errors", errors)
@@ -107,6 +118,23 @@ def collect(db, seller):
     status = "connection_unavailable" if transport.connection_problem(errors) else "partial_failure" if errors else "ok"
     return {"status": status, "products": len(active_ids),
             "review_sources": review_checks, "forums": forum_checks, "errors": errors}
+
+
+def refresh_compatibility(db, uid, url, detail, errors):
+    snapshot = compatibility.UNKNOWN
+    if detail is not None:
+        format_url = f"{url}/asset-formats/unreal-engine"
+        with source_attempt(errors, "compatibility", format_url):
+            has_unreal = compatibility.has_unreal(detail)
+            if has_unreal:
+                versions = compatibility.declared_versions(sources.fetch(format_url))
+                if versions:
+                    snapshot = {"status": "declared", "versions": versions}
+            elif has_unreal is False:
+                snapshot = compatibility.NOT_UNREAL
+    if snapshot != db.source(uid, "compatibility"):
+        with db.db:
+            db.set_source(uid, "compatibility", snapshot)
 
 
 def save_reviews(db, product, previous, latest, detail):
