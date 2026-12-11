@@ -60,6 +60,12 @@ Events follow per-kind notification policies. OS delivery is recorded separately
 from explicit human acknowledgement. Local tests exercise the same reminder path
 through a separate database/task, without a Fab request.
 
+Source-error alert streaks are keyed by check stage and source URL, then stored
+in SQLite. A check contributes at most one failure per source. The existing
+five-minute Engine task also services pending Fab retries under the same job
+lock. It only collects the seller when a retry deadline exists and is due.
+Confirmed failures feed the opt-in GitHub reporter through its existing allowlist.
+
 ## Installer contract
 
 build.ps1 compiles an onedir app, then appends a compressed payload, length, SHA-256
@@ -81,6 +87,11 @@ without resetting the existing schedule anchor. Only FabWatch-Check loses its
 LogonTrigger and StartWhenAvailable catch-up when disabled. Review/test reminders
 and the tray sign-in entry remain independent. Existing recent-run deduplication
 still applies to the collector. A connected seller is required for collection.
+
+Opening the desktop window, including reopening it from the tray, runs a seller
+check when the startup preference is on and no check has started in the past
+minute. The same worker checks due Engine sources. The global collection lock
+prevents duplicate jobs when the window opens during a scheduled check.
 
 In 1.2.3 both Test buttons enqueue persistent synthetic events into test-reviews.
 The compatibility names confirm_review, awaiting_review and FabWatch-Reviews now

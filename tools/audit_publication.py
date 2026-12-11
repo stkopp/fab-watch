@@ -16,11 +16,15 @@ def audit(root=ROOT):
         relative = path.relative_to(root)
         if SKIP.intersection(relative.parts) or not path.is_file():
             continue
+        if relative.parts[0] == "android" and (
+                {".gradle", ".idea", "build"}.intersection(relative.parts) or path.name == "local.properties"):
+            continue
         count += 1
         if (FORBIDDEN.intersection(relative.parts) or path.suffix in {".sqlite", ".db", ".log", ".exe", ".pem", ".key"}
                 or path.name in {"settings.json", "update-state.json", ".env"}):
             errors.append(f"Local state/credential/build artifact: {relative}")
-        if path.suffix.lower() in {".png", ".jpg", ".ico"}:
+        if (path.suffix.lower() in {".png", ".jpg", ".ico"}
+                or relative.as_posix() == "android/gradle/wrapper/gradle-wrapper.jar"):
             continue
         text = path.read_text("utf-8-sig")
         if re.search(r"[A-Z]:[\\/]Users[\\/][^\\/\s]+", text, re.I):

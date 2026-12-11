@@ -209,7 +209,8 @@ class EngineTests(unittest.TestCase):
                     yield from descendants(child)
             save = next(w for w in descendants(dialog) if w.winfo_class() == "TButton" and w.cget("text") == "Save")
             save.invoke()
-            self.assertEqual(saved, [{"notifications": policies({}), "popout_layout": "sequential"}])
+            self.assertEqual(saved, [{"notifications": policies({}), "popout_layout": "sequential",
+                                      "snooze_minutes": 30, "test_delay_minutes": 5, "test_lifetime_minutes": 60}])
             self.assertFalse((rt.ROOT / "profiles").exists())
         finally:
             root.destroy()

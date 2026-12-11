@@ -9,3 +9,5 @@
 *.png binary
 *.jpg binary
 *.ico binary
+*.jar binary
+android/gradlew text eol=lf

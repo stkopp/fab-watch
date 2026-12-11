@@ -91,7 +91,8 @@ class ReminderQueueTests(unittest.TestCase):
                 snooze(seller_db, "review", 10)
                 view.refresh_view()
                 self.assertEqual(view.displayed_unread, (1, 1))
-                view.show_unread()
+                with patch.object(view, "check_on_open"):
+                    view.show_unread()
                 self.assertEqual(view.feed.get_children(), ("review",))
                 self.assertEqual(view.engine_table.get_children(), ("release",))
                 seller_db.confirm_review("review")

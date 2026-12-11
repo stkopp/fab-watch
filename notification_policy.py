@@ -43,6 +43,8 @@ def policies(config):
 
 
 def due(db, event, policy, clock):
+    if not event.get("available_at", 0) <= clock < event.get("expires_at", float("inf")):
+        return False
     snoozed = db.meta("snooze:" + event["event_id"])
     if snoozed:
         return clock >= snoozed
@@ -66,13 +68,13 @@ def remember(db, event, policy, clock):
 
 def snooze(db, event_id, minutes, clock=None):
     import time
-    if type(minutes) is not int or not 5 <= minutes <= 10080:
-        raise ValueError("Snooze must be 5–10080 minutes")
+    if type(minutes) is not int or not 1 <= minutes <= 10080:
+        raise ValueError("Snooze must be 1–10080 minutes")
     with db.db:
         db.set_meta("snooze:" + event_id, (time.time() if clock is None else clock) + minutes * 60)
 
 
-def ask_snooze(parent, callback):
+def ask_snooze(parent, callback, default=30):
     import sqlite3
     import tkinter as tk
     from tkinter import ttk, messagebox
@@ -83,13 +85,13 @@ def ask_snooze(parent, callback):
     frame.pack(fill="both", expand=True)
     ttk.Label(frame, text="Remind me in (minutes)").pack(anchor="w", pady=(0, 8))
     value = ttk.Combobox(frame, values=("10", "30", "60", "120", "720", "1440"), width=25)
-    value.set("30")
+    value.set(str(default))
     value.pack(fill="x", pady=(0, 12))
     def apply():
         try:
             minutes = int(value.get())
-            if not 5 <= minutes <= 10080:
-                raise ValueError("Choose 5–10080 minutes")
+            if not 1 <= minutes <= 10080:
+                raise ValueError("Choose 1–10080 minutes")
             callback(minutes)
         except (ValueError, OSError, sqlite3.Error) as exc:
             messagebox.showerror("Remind me later", str(exc), parent=window)

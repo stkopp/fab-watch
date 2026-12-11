@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from contextlib import closing
@@ -18,6 +19,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import runtime as rt
+import compatibility as compat
+from compatibility_window import choose_product
 import issue_reports
 import sources
 from updates import UpdateUI
@@ -85,6 +88,7 @@ class App:
         self.selected = None
         self.snapshot = None
         self.page = 0
+        self.feed_pages = 1
         self.feed_sort = ("Date", True)
         self.product_sort = (None, False)
         self.tray = None
@@ -137,11 +141,14 @@ class App:
             ("Test review", self.test_review),
             ("Test comment", self.test_comment),
             ("Test engine alert", self.test_engine),
+            ("Test activity…", self.test_activity),
             ("App updates…", self.updates.open),
         )).pack(side="right", padx=(6, 0))
         self.add_menu(workspace, "Settings", (
             ("Seller and schedule", self.toggle_seller_settings),
             ("Notifications…", self.notification_settings),
+            ("UE compatibility…", self.compatibility_settings),
+            ("Activity and history…", self.activity_settings),
             ("GitHub issue reports…", self.github_report_settings),
         )).pack(side="right")
         settings = tk.Frame(body, bg=PANEL, padx=13, pady=10, highlightbackground=EDGE, highlightthickness=1)
@@ -231,13 +238,24 @@ class App:
         self.open_button = ttk.Button(commands, text="Open source", command=self.open_selected, state="disabled")
         self.open_button.pack(side="right", padx=8)
         self.feed = self.table(feed, (("Type", 105), ("Product", 250), ("From", 140), ("Date", 120), ("Status", 110)), 4)
+        self.feed.bind("<MouseWheel>", self.scroll_feed)
+        self.feed.scrollbar.configure(command=self.scrollbar_feed)
+        self.feed.configure(yscrollcommand=self.feed_scroll_position)
         self.set_sort_headers(self.feed, self.feed_sort, self.sort_feed)
         self.feed.bind("<<TreeviewSelect>>", self.select)
         self.feed.bind("<Double-Button-1>", lambda _: self.open_selected())
-        self.catalog = self.table(catalog, (("Product", 380), ("Type", 100), ("Ratings", 90), ("Discussion", 115)), 12)
+        self.catalog = self.table(catalog, (("Product", 320), ("Type", 75), ("Ratings", 65),
+                                           ("Discussion", 95), ("UE versions", 250)), 12)
         self.set_sort_headers(self.catalog, self.product_sort, self.sort_products)
         self.catalog.bind("<Double-Button-1>", self.open_product)
-        ttk.Button(catalog, text="Open selected product", command=self.open_product).pack(anchor="e", pady=(8, 0))
+        product_actions = ttk.Frame(catalog)
+        product_actions.pack(anchor="e", pady=(8, 0))
+        self.product_reminders = ttk.Button(product_actions, text="UE update reminders…",
+                                            command=self.product_compatibility_settings, state="disabled")
+        self.product_reminders.pack(side="left", padx=(0, 8))
+        ttk.Button(product_actions, text="Open selected product", command=self.open_product).pack(side="left")
+        self.catalog.bind("<<TreeviewSelect>>", lambda _: self.product_reminders.state(
+            ["!disabled"] if self.catalog.selection() else ["disabled"]))
 
         self.tabs.enable_traversal()
         self.root.bind("<F5>", lambda _: self.refresh())
@@ -260,7 +278,7 @@ class App:
             self.url_entry.focus_set()
 
     def test_engine(self):
-        self.run_job("Creating a test engine alert…", lambda: rt.create_test_review("engine_release"))
+        self.schedule_test("engine_release")
 
     def show_unread(self):
         self.show()
@@ -295,6 +313,117 @@ class App:
                     rt.scheduler("/Run", "/TN", task, check=False)
             self.run_job("Saving notification settings…", apply)
         open_settings(self.root, self.config, save)
+
+    def compatibility_settings(self):
+        if self.pending:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("UE compatibility")
+        window.transient(self.root)
+        form = ttk.Frame(window, padding=18)
+        form.pack(fill="both", expand=True)
+        enabled = tk.BooleanVar(window, self.config[compat.ENABLED])
+        ttk.Checkbutton(form, text="Remind me about products missing the latest Unreal Engine release",
+                        variable=enabled).pack(anchor="w")
+        ttk.Label(form, text="Repeat every (min)").pack(anchor="w", pady=(10, 2))
+        interval = ttk.Entry(form, width=12)
+        interval.insert(0, str(self.config[compat.INTERVAL]))
+        interval.pack(anchor="w")
+        hidden = ""
+        seller = self.config.get("seller")
+        if seller:
+            path = rt.profile(seller) / "monitor.sqlite"
+            with closing(Store(path).db) as conn:
+                row = conn.execute("SELECT value FROM meta WHERE key=?", (compat.HIDDEN_RELEASE,)).fetchone()
+                hidden = json.loads(row[0]) if row else ""
+        restore = tk.BooleanVar(window, False)
+        if hidden:
+            ttk.Checkbutton(form, text=f"Restore reminders for Unreal Engine {hidden}",
+                            variable=restore).pack(anchor="w", pady=(8, 0))
+
+        def save():
+            try:
+                minutes = int(interval.get())
+                if not 5 <= minutes <= 10080:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("UE compatibility", "Enter an interval from 5 to 10080 minutes.", parent=window)
+                return
+            config = {**self.config, compat.ENABLED: enabled.get(), compat.INTERVAL: minutes}
+            restore_release = restore.get()
+
+            def apply():
+                rt.save_settings(config)
+                if restore_release:
+                    db = Store(path)
+                    with closing(db.db), db.db:
+                        if db.meta(compat.HIDDEN_RELEASE) == hidden:
+                            db.set_meta(compat.HIDDEN_RELEASE, "")
+                rt.scheduler("/Run", "/TN", rt.ENGINE_REMINDER_TASK, check=False)
+
+            self.run_job("Saving compatibility settings…", apply)
+            window.destroy()
+
+        ttk.Button(form, text="Save", style="Accent.TButton", command=save).pack(anchor="e", pady=(12, 0))
+        window.grab_set()
+
+    def product_compatibility_settings(self):
+        ids = self.catalog.selection()
+        if not ids:
+            return
+        uid = ids[0]
+        path = rt.profile(self.config["seller"]) / "monitor.sqlite"
+        db = Store(path)
+        with closing(db.db):
+            current = compat.product_mute(db, uid)
+        engine = Store(rt.engine_folder() / "monitor.sqlite")
+        with closing(engine.db):
+            version = compat.release(engine)
+
+        def apply(mute):
+            seller_db = Store(path)
+            with closing(seller_db.db):
+                compat.set_product_mute(seller_db, uid, mute)
+
+        choose_product(self.root, self.products[uid]["title"], current, version, apply)
+
+    def activity_settings(self):
+        if self.pending:
+            return
+        window = tk.Toplevel(self.root)
+        window.title("Activity and history")
+        window.transient(self.root)
+        form = ttk.Frame(window, padding=18)
+        form.pack(fill="both", expand=True)
+        continuous = tk.BooleanVar(value=self.config["continuous_feed"])
+        author = tk.BooleanVar(value=self.config["show_author_comments"])
+        ttk.Checkbutton(form, text="Load more activity as you scroll", variable=continuous).pack(anchor="w")
+        ttk.Checkbutton(form, text="Show seller-authored comments", variable=author).pack(anchor="w", pady=(4, 10))
+        keep_all = tk.BooleanVar(value=self.config["history_limit"] is None)
+        ttk.Radiobutton(form, text="Keep all history", variable=keep_all, value=True).pack(anchor="w")
+        ttk.Radiobutton(form, text="Delete older read items", variable=keep_all, value=False).pack(anchor="w")
+        ttk.Label(form, text="Read items to keep (unread items are kept)").pack(anchor="w", pady=(8, 2))
+        limit = ttk.Entry(form, width=12)
+        limit.insert(0, str(self.config["history_limit"] or 50))
+        limit.pack(anchor="w")
+
+        def save():
+            try:
+                config = {**self.config, "continuous_feed": continuous.get(), "show_author_comments": author.get(),
+                          "history_limit": None if keep_all.get() else int(limit.get())}
+                rt.validate_history(config)
+            except ValueError as exc:
+                messagebox.showerror("Activity and history", str(exc), parent=window)
+                return
+            def apply():
+                rt.save_settings(config)
+                rt.prune_history(config)
+            self.page = 0
+            self.run_job("Saving activity settings…", apply)
+            window.destroy()
+
+        ttk.Button(form, text="Save", style="Accent.TButton", command=save).pack(anchor="e", pady=(12, 0))
+        window.grab_set()
 
     def github_report_settings(self):
         if self.pending:
@@ -414,6 +543,7 @@ class App:
             db = Store(rt.ROOT / "engine" / "monitor.sqlite")
             try:
                 db.confirm_review(ids[0])
+                db.trim_history(self.config["history_limit"])
             finally:
                 db.db.close()
             self.refresh_view()
@@ -434,7 +564,7 @@ class App:
                 snooze(db, event_id, minutes)
             finally:
                 db.db.close()
-        ask_snooze(self.root, apply)
+        ask_snooze(self.root, apply, self.config["snooze_minutes"])
 
     def select_url(self):
         self.url_entry.selection_range(0, "end")
@@ -470,10 +600,12 @@ class App:
         finally:
             self.url_menu.grab_release()
 
-    def show(self):
+    def show(self, check=True):
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+        if check:
+            self.check_on_open()
 
     def enable_tray(self, hidden=False):
         self.tray = TrayIcon()
@@ -481,6 +613,8 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.close_window)
         if hidden and self.tray.ready:
             self.root.withdraw()
+        elif not hidden:
+            self.root.after_idle(self.check_on_open)
         self.root.after(150, self.poll_tray)
 
     def close_window(self):
@@ -499,11 +633,11 @@ class App:
             elif action == "unread":
                 self.show_unread()
             elif action == "refresh":
-                self.show()
+                self.show(check=False)
                 self.refresh()
             elif action == "exit":
                 if self.pending:
-                    self.show()
+                    self.show(check=False)
                     self.status.configure(text="Wait for the current check to finish before exiting.", fg=ACCENT)
                 else:
                     self.root.destroy()
@@ -519,15 +653,18 @@ class App:
             tree.heading(name, text=name)
             tree.column(name, width=width, minwidth=70, stretch=name == "Product")
         scroll = ttk.Scrollbar(panel, orient="vertical", command=tree.yview)
+        tree.scrollbar = scroll
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
         return tree
 
-    def run_job(self, message, job):
+    def run_job(self, message, job, *, quiet_when_busy=False):
         if self.pending:
             return
         self.pending = True
+        if message.startswith(("Checking", "Refreshing", "Connecting")):
+            self.check_button_state(True)
         self.connection_status = None
         self.status.configure(text=message, fg=ACCENT)
         for button in (self.connect_button, self.refresh_button, self.interval, self.auto_check_button):
@@ -538,7 +675,8 @@ class App:
                     result = job()
                 self.results.put((result, None))
             except BlockingIOError:
-                self.results.put((None, "A background check is already running. Try again shortly."))
+                error = None if quiet_when_busy else "A background check is already running. Try again shortly."
+                self.results.put((None, error))
             except SourceError as exc:
                 self.results.put((None, exc))
             except Exception as exc:
@@ -572,6 +710,27 @@ class App:
             return
         self.run_job("Refreshing catalog and activity…", lambda: rt.check(config))
 
+    def check_button_state(self, checking):
+        self.refresh_button.configure(text="Checking…" if checking else "Check now",
+                                      style="Checking.TButton" if checking else "Accent.TButton")
+        self.refresh_button.state(["disabled" if checking or self.pending else "!disabled"])
+
+    def check_on_open(self):
+        config = self.config.copy()
+        if self.pending or not config.get("auto_check_after_launch", True):
+            return
+        engine_enabled = any(policy.get("check") for policy in policies(config).values())
+        if not config.get("seller") and not engine_enabled:
+            return
+
+        def collect():
+            if config.get("seller"):
+                rt.check(config, on_open=True)
+            if engine_enabled:
+                rt.check_engine(config)
+
+        self.run_job("Checking sources…", collect, quiet_when_busy=True)
+
     def change_interval(self, _=None):
         config = {**self.config, "interval": int(self.interval.get().split()[0])}
         def apply():
@@ -595,10 +754,39 @@ class App:
             rt.configure_engine(config)
         self.run_job("Saving startup check preference…", apply)
 
-    def change_page(self, delta):
-        self.page = max(0, self.page + delta)
+    def change_page(self, delta, position=0):
+        self.page = min(self.feed_pages - 1, max(0, self.page + delta))
         self.refresh_view(force=True)
-        self.feed.yview_moveto(0)
+        self.feed.yview_moveto(position)
+
+    def scroll_feed(self, event):
+        if not self.config["continuous_feed"]:
+            return
+        self.scrollbar_feed("scroll", -int(event.delta / 120), "units")
+        return "break"
+
+    def scrollbar_feed(self, command, value, *args):
+        if not self.config["continuous_feed"]:
+            self.feed.yview(command, value, *args)
+            return
+        if command == "moveto":
+            position = max(0, float(value)) * self.feed_pages
+            page = min(int(position), self.feed_pages - 1)
+            self.change_page(page - self.page, position - page)
+            return
+        step = int(value)
+        top, bottom = self.feed.yview()
+        if step > 0 and bottom >= 1 and self.page + 1 < self.feed_pages:
+            self.change_page(1)
+        elif step < 0 and top <= 0 and self.page:
+            self.change_page(-1, 1)
+        else:
+            self.feed.yview(command, value, *args)
+
+    def feed_scroll_position(self, first, last):
+        if self.config["continuous_feed"]:
+            first, last = ((self.page + float(n)) / self.feed_pages for n in (first, last))
+        self.feed.scrollbar.set(first, last)
 
     @staticmethod
     def set_sort_headers(tree, sort, callback):
@@ -623,10 +811,68 @@ class App:
         self.catalog.yview_moveto(0)
 
     def test_review(self):
-        self.run_job("Creating a test review…", rt.create_test_review)
+        self.schedule_test("new_review")
 
     def test_comment(self):
-        self.run_job("Creating a test comment…", lambda: rt.create_test_review("new_comment"))
+        self.schedule_test("new_comment")
+
+    def schedule_test(self, kind):
+        if self.pending:
+            return
+        self.run_job("Scheduling a test notification…", lambda: rt.create_test_review(kind))
+        self.test_activity()
+
+    def test_activity(self):
+        existing = getattr(self, "test_window", None)
+        if existing and existing.winfo_exists():
+            existing.lift()
+            return
+        window = self.test_window = tk.Toplevel(self.root)
+        window.title("Test activity")
+        window.transient(self.root)
+        window.geometry("730x260")
+        form = ttk.Frame(window, padding=12)
+        form.pack(fill="both", expand=True)
+        ttk.Label(form, text="Scheduled tests use your usual notification settings.").pack(anchor="w", pady=(0, 8))
+        tree = self.table(form, (("Type", 140), ("Scheduled", 180), ("Expires", 180), ("Status", 140)), 5)
+        previous = None
+
+        def refresh():
+            nonlocal previous
+            clock = time.time()
+            path = rt.ROOT / "test-reviews" / "monitor.sqlite"
+            rows = []
+            if path.is_file():
+                try:
+                    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+                        rows = conn.execute(
+                            "SELECT value FROM events WHERE json_extract(value,'$.expires_at')>? "
+                            "ORDER BY created DESC LIMIT 50", (clock,)).fetchall()
+                except sqlite3.Error:
+                    logging.exception("Could not read test activity")
+            values = []
+            for (raw,) in rows:
+                event = json.loads(raw)
+                start, end = event["available_at"], event["expires_at"]
+                state = "Read" if event.get("confirmed_by_user_at") else "Scheduled" if clock < start else "Unread"
+                values.append((LABELS[event["kind"]], format_time(datetime.fromtimestamp(start, timezone.utc)),
+                               format_time(datetime.fromtimestamp(end, timezone.utc)), state))
+            if values != previous:
+                tree.delete(*tree.get_children())
+                for value in values:
+                    tree.insert("", "end", values=value)
+                previous = values
+            return window.after(1000, tick)
+
+        def tick():
+            window.timer = refresh()
+
+        def close():
+            window.after_cancel(window.timer)
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close)
+        tick()
 
     def poll(self):
         try:
@@ -635,6 +881,7 @@ class App:
             pass
         else:
             self.pending = False
+            self.check_button_state(False)
             new_config = rt.settings()
             if new_config.get("seller") != self.config.get("seller"):
                 self.page = 0
@@ -684,7 +931,8 @@ class App:
         self.update_unread()
 
     def read_snapshot(self, conn, force):
-        meta = {key: json.loads(value) for key, value in conn.execute("SELECT key,value FROM meta")}
+        meta = {key: json.loads(value) for key, value in conn.execute(
+            "SELECT key,value FROM meta WHERE key IN ('last_report','last_run_at','checking','active_product_ids')")}
         report = meta.get("last_report") or {}
         count, latest, read, confirmed = conn.execute(
             "SELECT count(*),max(created),max(accepted),max(json_extract(value,'$.confirmed_by_user_at')) FROM events").fetchone()
@@ -698,6 +946,7 @@ class App:
         checking = meta.get("checking")
         active = checking and (datetime.now(timezone.utc) - datetime.fromisoformat(checking)).total_seconds() < 1500
         if not self.pending:
+            self.check_button_state(bool(active))
             errors = report.get("errors", [])
             if self.connection_status or connection_problem(errors) and not active:
                 status = self.connection_status or "No connection to the source"
@@ -713,6 +962,7 @@ class App:
         self.snapshot = token
         previous = self.feed.selection()
         self.feed.delete(*self.feed.get_children())
+        selected_product = self.catalog.selection()
         self.catalog.delete(*self.catalog.get_children())
         self.events.clear()
         self.products.clear()
@@ -723,12 +973,19 @@ class App:
                             "AND (? IS NULL OR json_extract(value,'$.kind')=?)")
         if self.filter.get() == "Unread":
             where += " AND " + unread_filter
+        if not self.config["show_author_comments"]:
+            conn.create_function("fab_own", 1, lambda value: own_message(json.loads(value)))
+            where += " AND NOT (json_extract(value,'$.kind')='new_comment' AND fab_own(value))"
         size = conn.execute(f"SELECT count(*) FROM events {where}", (filter_kind, filter_kind)).fetchone()[0]
         last_page = max(0, (size - 1) // PAGE_SIZE)
+        self.feed_pages = last_page + 1
         self.page = min(self.page, last_page)
         first = self.page * PAGE_SIZE + 1
-        self.page_label.configure(text=f"{first}–{min(first + PAGE_SIZE - 1, size)} of {size}" if size else "0 events")
-        if last_page:
+        page_text = f"Page {self.page + 1} / {self.feed_pages}" if size else "0 events"
+        if self.config["continuous_feed"] and size:
+            page_text = f"{first}–{min(first + PAGE_SIZE - 1, size)} of {size}"
+        self.page_label.configure(text=page_text)
+        if last_page and not self.config["continuous_feed"]:
             self.paging.pack(side="right", before=self.page_label)
         else:
             self.paging.pack_forget()
@@ -761,7 +1018,7 @@ class App:
         active_ids = meta.get("active_product_ids")
         products = {row[0]: json.loads(row[1]) for row in conn.execute("SELECT id,value FROM products")}
         source_data = {(row[0], row[1]): json.loads(row[2]) for row in conn.execute(
-            "SELECT product,stage,value FROM sources WHERE stage IN ('detail','forum_link')")}
+            "SELECT product,stage,value FROM sources WHERE stage IN ('detail','forum_link','compatibility')")}
         product_rows = []
         for uid in (active_ids if active_ids is not None else products):
             p = products.get(uid)
@@ -770,7 +1027,8 @@ class App:
             self.products[uid] = p
             ratings = (source_data.get((uid, "detail"), {}).get("ratings") or {}).get("total", "—")
             product_rows.append((uid, (p["title"], "Bundle" if p["kind"] == "bundles" else "Listing",
-                ratings, "Available" if (uid, "forum_link") in source_data else "—")))
+                ratings, "Available" if (uid, "forum_link") in source_data else "—",
+                compat.version_label(source_data.get((uid, "compatibility"), {})))))
         column, descending = self.product_sort
         if column:
             index = list(self.catalog["columns"]).index(column)
@@ -780,6 +1038,8 @@ class App:
                 product_rows.sort(key=lambda row: row[1][index].casefold(), reverse=descending)
         for uid, values in product_rows:
             self.catalog.insert("", "end", iid=uid, values=values)
+        if selected_product and self.catalog.exists(selected_product[0]):
+            self.catalog.selection_set(selected_product[0])
         discussions = sum((uid, "forum_link") in source_data for uid in self.products)
         self.subtitle.configure(text=f"{len(self.products)} products  ·  {discussions} discussions")
 
@@ -806,6 +1066,7 @@ class App:
         db = Store(rt.profile(self.config["seller"]) / "monitor.sqlite")
         try:
             db.confirm_review(self.selected["event_id"])
+            db.trim_history(self.config["history_limit"])
         except Exception as exc:
             messagebox.showerror("Fab Watch", str(exc), parent=self.root)
         finally:
@@ -896,7 +1157,7 @@ def main():
         config["notifications"] = policies(config)
         rt.configure_engine(config)
         if (rt.ROOT / "test-reviews" / "monitor.sqlite").exists():
-            rt.register_task(rt.TEST_REVIEW_TASK, "--test-reminder", 10,
+            rt.register_task(rt.TEST_REVIEW_TASK, "--test-reminder", 5,
                              datetime.now(timezone.utc))
         else:
             rt.scheduler("/Delete", "/TN", rt.TEST_REVIEW_TASK, "/F", check=False)
@@ -910,7 +1171,10 @@ def main():
     if opts.engine_check:
         try:
             with exclusive(rt.ROOT, "job.lock"):
-                rt.check_engine(rt.settings())
+                config = rt.settings()
+                rt.check_engine(config)
+                if config.get("seller"):
+                    rt.check(config, retry_only=True)
         except BlockingIOError:
             pass
         return 0

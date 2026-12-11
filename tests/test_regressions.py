@@ -19,7 +19,7 @@ import runtime as rt
 import sources
 import collector
 from storage import Store, encode
-from review_reminder import awaiting_review, ReviewWindow
+from review_reminder import awaiting_review, expire_tests, ReviewWindow
 from windows_shell import TrayIcon, show_existing
 
 
@@ -34,7 +34,7 @@ class RevisionTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_clean_profile_and_corrupt_settings_preserved(self):
-        self.assertEqual(rt.settings(), {"interval": 60, "auto_check_after_launch": True})
+        self.assertEqual(rt.settings(), {"interval": 60, "auto_check_after_launch": True, **rt.HISTORY_DEFAULTS})
         path = rt.ROOT / "settings.json"
         path.write_text('{invalid')
         with self.assertRaises(ValueError):
@@ -97,6 +97,47 @@ class RevisionTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_opening_window_checks_sources_with_startup_preference(self):
+        seller = {"id": "fixture", "name": "Demo seller", "url": "https://www.fab.com/sellers/Demo"}
+        rt.initialize(seller)
+        rt.save_settings({"seller": seller, "interval": 60})
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            view = app.App(root)
+            with patch.object(view, "run_job", side_effect=lambda message, job, **opts: job()) as job, \
+                 patch.object(rt, "check") as seller_check, patch.object(rt, "check_engine") as engine_check:
+                view.show()
+                seller_check.assert_called_once_with(view.config, on_open=True)
+                engine_check.assert_called_once_with(view.config)
+                self.assertTrue(job.call_args.kwargs["quiet_when_busy"])
+                view.config["auto_check_after_launch"] = False
+                view.show()
+                self.assertEqual(job.call_count, 1)
+            root.update_idletasks()
+        finally:
+            root.destroy()
+
+    def test_open_check_deduplicates_recent_attempt_without_waiting_for_interval(self):
+        from datetime import datetime, timedelta, timezone
+        seller = {"id": "fixture", "name": "Demo seller", "url": "https://www.fab.com/sellers/Demo"}
+        config = {"seller": seller, "interval": 60}
+        db = Store(rt.initialize(seller) / "monitor.sqlite")
+        try:
+            with patch.object(rt, "collect", return_value={"products": 0, "forums": 0, "errors": []}) as collect:
+                with db.db:
+                    db.set_meta("last_started_at", datetime.now(timezone.utc).isoformat())
+                rt.check(config, on_open=True, deliver=False)
+                collect.assert_not_called()
+                with db.db:
+                    db.set_meta("last_started_at", (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat())
+                rt.check(config, scheduled=True, deliver=False)
+                collect.assert_not_called()
+                rt.check(config, on_open=True, deliver=False)
+                collect.assert_called_once()
+        finally:
+            db.db.close()
+
     def test_clipboard_layout_independent_and_replacement(self):
         root = tk.Tk()
         root.withdraw()
@@ -140,7 +181,7 @@ class RevisionTests(unittest.TestCase):
         with patch.object(rt, "register_task") as register, patch.object(rt, "scheduler") as scheduler:
             rt.create_test_review()
             rt.create_test_review()
-        self.assertEqual(register.call_args.args[:3], (rt.TEST_REVIEW_TASK, "--test-reminder", 10))
+        self.assertEqual(register.call_args.args[:3], (rt.TEST_REVIEW_TASK, "--test-reminder", 5))
         scheduler.assert_called_with("/Run", "/TN", rt.TEST_REVIEW_TASK)
         db = Store(rt.ROOT / "test-reviews" / "monitor.sqlite")
         try:
@@ -151,14 +192,65 @@ class RevisionTests(unittest.TestCase):
         finally:
             db.db.close()
 
+    def test_expiration_removes_test_and_reminder_state(self):
+        with patch.object(rt, "register_task"), patch.object(rt, "scheduler"), patch.object(rt.time, "time", return_value=1000):
+            rt.create_test_review("new_comment", {"test_delay_minutes": 2, "test_lifetime_minutes": 3})
+        db = Store(rt.ROOT / "test-reviews" / "monitor.sqlite")
+        try:
+            event = next(db.records())
+            self.assertEqual((event["available_at"], event["expires_at"]), (1120, 1300))
+            key = event["event_id"]
+            db.confirm_review(key)
+            with db.db:
+                db.set_meta("snooze:" + key, 1500)
+                db.set_meta("test_toast:" + key, True)
+            with patch("review_reminder.send") as send:
+                expire_tests(db, 1299)
+                send.assert_not_called()
+                self.assertIsNotNone(next(db.records(), None))
+                expire_tests(db, 1300)
+                send.assert_called_once_with({"remove_tags": [key[-16:]]})
+            self.assertIsNone(next(db.records(), None))
+            self.assertIsNone(db.meta("snooze:" + key))
+        finally:
+            db.db.close()
+
+    def test_retention_preserves_unread_and_dedupes_retired_ids(self):
+        path = rt.ROOT / "history.sqlite"
+        db = Store(path, create=True)
+        try:
+            with db.db:
+                for i in range(55):
+                    db.event(f"history-{i}", {"kind": "new_review", "silent": True,
+                             "detected_at": f"2026-06-01T00:00:{i:02}Z"})
+                db.event("old-unread", {"kind": "new_comment", "detected_at": "2026-01-01T00:00:00Z",
+                                       "acknowledged_at": "2026-01-01T01:00:00Z"})
+            db.trim_history(None)
+            self.assertEqual(len(list(db.records())), 56)
+            db.trim_history(50)
+            self.assertEqual(len(list(db.records())), 51)
+            self.assertEqual([e["event_id"] for e in awaiting_review(db)], ["old-unread"])
+        finally:
+            db.db.close()
+        db = Store(path)
+        try:
+            with db.db:
+                db.event("history-0", {"kind": "new_review"})
+            self.assertIsNone(next(db.records(event_id="history-0"), None))
+            db.confirm_review("old-unread")
+            db.trim_history(50)
+            self.assertIsNone(next(db.records(event_id="old-unread"), None))
+        finally:
+            db.db.close()
+
     def test_close_repeats_at_600_seconds_restart_and_manual_confirmation(self):
         for kind in ("new_review", "new_comment"):
             with self.subTest(kind=kind):
                 self.check_reminder_lifecycle(kind)
 
     def check_reminder_lifecycle(self, kind):
-        with patch.object(rt, "register_task"), patch.object(rt, "scheduler"):
-            rt.create_test_review(kind)
+        with patch.object(rt, "register_task"), patch.object(rt, "scheduler"), patch.object(rt.time, "time", return_value=940):
+            rt.create_test_review(kind, {"test_delay_minutes": 1})
         path = rt.ROOT / "test-reviews" / "monitor.sqlite"
         db = Store(path)
         root = tk.Tk()
@@ -171,6 +263,8 @@ class RevisionTests(unittest.TestCase):
             with patch("review_reminder.time.time", return_value=clock):
                 window.refresh()
         try:
+            refresh_at(999)
+            self.assertEqual(root.state(), "withdrawn")
             refresh_at(1000)
             self.assertEqual(root.state(), "normal")
             with patch("review_reminder.time.time", return_value=1001):
@@ -240,11 +334,19 @@ class RevisionTests(unittest.TestCase):
             for i in range(45):
                 db.event(str(i), {"kind": "new_review" if i % 2 else "new_comment",
                                   "product": f"Product {i:02}", "author": f"Buyer {i:02}", "silent": True})
+            db.event("seller-comment", {"kind": "new_comment", "author_id": 4, "owner_id": 4, "silent": True,
+                                        "detected_at": "2099-01-01T00:00:00Z"})
         db.db.close()
         root = tk.Tk()
         root.withdraw()
         try:
             view = app.App(root)
+            self.assertNotIn("seller-comment", view.events)
+            view.config["show_author_comments"] = True
+            view.refresh_view(force=True)
+            self.assertIn("seller-comment", view.events)
+            view.config["show_author_comments"] = False
+            view.refresh_view(force=True)
             first = set(view.feed.get_children())
             view.older_button.invoke()
             self.assertTrue(first.isdisjoint(view.feed.get_children()))
@@ -256,7 +358,15 @@ class RevisionTests(unittest.TestCase):
             self.assertTrue(all(v == values[0] for v in values))
             view.filter.set("Reviews")
             view.change_filter()
+            self.assertEqual(view.page_label.cget("text"), "Page 1 / 2")
+            view.config["continuous_feed"] = True
+            view.change_filter()
             self.assertEqual(view.page_label.cget("text"), "1–20 of 22")
+            root.deiconify()
+            root.update_idletasks()
+            view.feed.yview_moveto(1)
+            view.scrollbar_feed("scroll", "1", "units")
+            self.assertEqual(view.page_label.cget("text"), "21–22 of 22")
         finally:
             root.destroy()
 

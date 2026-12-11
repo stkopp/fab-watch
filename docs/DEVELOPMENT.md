@@ -20,12 +20,12 @@ The suite is Windows-specific and needs an interactive desktop for Tk/native tra
 tests. It uses synthetic temporary state and mocks network/task mutation calls.
 It does not install the application or modify a real seller's database.
 
-Build products go to `.build/` and `dist/FabWatchSetup-1.4.0-x64.exe`. Both directories
+Build products go to `.build/` and `dist/FabWatchSetup-1.6.0-x64.exe`. Both directories
 are ignored by Git. You can keep the source directory completely free of products:
 
 ```powershell
 .\build.ps1 -Python (Resolve-Path .\.venv\Scripts\python.exe).Path -BuildDir C:\Temp\FabWatch-build -OutputDir C:\Temp\FabWatch-dist
-$env:FABWATCH_TEST_PACKAGE = 'C:\Temp\FabWatch-dist\FabWatchSetup-1.4.0-x64.exe'
+$env:FABWATCH_TEST_PACKAGE = 'C:\Temp\FabWatch-dist\FabWatchSetup-1.6.0-x64.exe'
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 Remove-Item Env:\FABWATCH_TEST_PACKAGE
 ```
@@ -45,9 +45,11 @@ is insufficient to isolate Windows tasks and registry registration.
    keyboard layout. Connect a public test seller; confirm the catalog/history.
 3. Refresh, change the interval, sort columns both ways and navigate pages. Verify
    Next update and error details. Do not manufacture reviews on the public site.
-4. Press Test review. Close its window and exit the main interface. After ten real
-   minutes verify that it returns. Press Mark as read yourself, restart and verify
-   that it does not return. Also test a pending reminder across sign-in.
+4. Schedule **Tools → Test review**. Close the main interface and verify the
+   alert first appears after the configured delay. Close the alert and verify
+   it returns at the configured review interval. Use a test lifetime longer
+   than that interval. Mark it read, restart, and verify it does not return.
+   Leave another test unread and verify it disappears when its lifetime ends.
 5. Press Test comment and inspect its configured notification and icon. Source failures
    must not erase history or be reported as an empty successful check.
 6. Install an update with keep-data selected. Compare history/confirmations. Test

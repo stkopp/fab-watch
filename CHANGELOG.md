@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.6.0 — 2026-12-11
+
+- Show the UE versions each product lists on Fab and remind sellers about products missing the latest stable release.
+- Repeat compatibility reminders daily by default. Mute a product for one release or all releases, or hide the current release for the whole catalog.
+- Show **Checking…** on the source check button while a check runs.
+- Publish the Android 0.3.0 test APK with background checks, local activity, and compatibility reminders.
+
+## 1.5.2 — 2026-12-01
+
+- Recheck Fab source failures before opening a Windows Source error alert.
+- Require three consecutive failures of the same source.
+
+## 1.5.1 — 2026-11-30
+
+- Check Fab when opening the Windows app, including from the tray.
+- Check due Unreal Engine sources at the same time.
+
+## 1.5.0 — 2026-11-29
+
+- Schedule local review, discussion, and Engine alerts with configurable delay and expiry.
+- Set a default snooze duration for notification actions.
+- Choose numbered pages or scroll loading and filter or sort by activity type.
+- Keep the latest 50 read items per history by default, with a keep-all option.
+- Show seller-authored discussion comments on request.
+
 ## 1.4.1 — 2026-11-23
 
 Connection failures now appear in the check status. Optional GitHub reporting

@@ -1,0 +1,29 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+
+android {
+    namespace 'com.fabwatch.android'
+    compileSdk 36
+    buildToolsVersion '35.0.1'
+
+    defaultConfig {
+        applicationId 'com.fabwatch.android'
+        minSdk 26
+        targetSdk 36
+        versionCode 5
+        versionName '0.3.0'
+        testInstrumentationRunner 'com.fabwatch.android.DeviceTests'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+}
+
+dependencies {
+    implementation 'androidx.work:work-runtime:2.10.1'
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+}

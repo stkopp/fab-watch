@@ -16,11 +16,12 @@ import repairs
 import issue_reports
 from notification_policy import policies, popout_layout
 import engine_releases
+import compatibility
 from collector import collect, source_attempt
 from storage import Store, encode, exclusive, identity, write_file
 from transport import NETWORK_MESSAGE, connection_problem, now
 
-VERSION = "1.4.1"
+VERSION = "1.6.0"
 ROOT = Path(os.environ["LOCALAPPDATA"]) / "FabWatch"
 CHECK_TASK = "FabWatch-Check"
 REVIEW_TASK = "FabWatch-Reviews"
@@ -30,18 +31,29 @@ ENGINE_REMINDER_TASK = "FabWatch-EngineReminders"
 HERE = Path(__file__).resolve().parent
 SCHEDULER = Path(os.environ["SystemRoot"]) / "System32" / "schtasks.exe"
 INTERVALS = (5, 10, 15, 30, 60, 120, 240, 720, 1440)
+HISTORY_DEFAULTS = {"history_limit": 50, "continuous_feed": False, "show_author_comments": False,
+                    "snooze_minutes": 30, "test_delay_minutes": 5, "test_lifetime_minutes": 60,
+                    **compatibility.DEFAULTS}
 
 
 def settings():
     path = ROOT / "settings.json"
     if not path.exists():
-        return {"interval": 60, "auto_check_after_launch": True}
+        return {"interval": 60, "auto_check_after_launch": True, **HISTORY_DEFAULTS}
     try:
         config = json.loads(path.read_bytes())
         if not isinstance(config, dict):
             raise ValueError("Expected an object")
         config.setdefault("interval", 60)
         config.setdefault("auto_check_after_launch", True)
+        for key, value in HISTORY_DEFAULTS.items():
+            config.setdefault(key, value)
+        validate_history(config)
+        if type(config[compatibility.ENABLED]) is not bool:
+            raise ValueError("Invalid compatibility setting")
+        minutes = config[compatibility.INTERVAL]
+        if type(minutes) is not int or not 5 <= minutes <= 10080:
+            raise ValueError("Invalid compatibility reminder interval")
         policies(config)
         popout_layout(config)
         if config.get("github_cli") is not None and not isinstance(config["github_cli"], str):
@@ -67,6 +79,26 @@ def settings():
 def save_settings(value):
     ROOT.mkdir(parents=True, exist_ok=True)
     write_file(ROOT / "settings.json", encode(value))
+
+
+def validate_history(config):
+    for key in ("continuous_feed", "show_author_comments"):
+        if type(config[key]) is not bool:
+            raise ValueError("Invalid activity setting")
+    for key in ("history_limit", "snooze_minutes", "test_delay_minutes", "test_lifetime_minutes"):
+        value = config[key]
+        if key == "history_limit" and value is None:
+            continue
+        if type(value) is not int or not 1 <= value <= 10080:
+            raise ValueError("Enter a number from 1 to 10080")
+
+
+def prune_history(config):
+    for path in live_activity_paths(config):
+        if path.is_file():
+            db = Store(path)
+            with closing(db.db):
+                db.trim_history(config["history_limit"])
 
 
 def profile(seller):
@@ -195,12 +227,17 @@ def notification_action(url):
         raise ValueError("Invalid event ID")
     db = Store(folder / "monitor.sqlite")
     try:
-        if not any(e["event_id"] == event_id and not own_message(e) for e in db.records(reminders=True)):
+        event = next((e for e in db.records(reminders=True, event_id=event_id)
+                      if not own_message(e)), None)
+        if not event or event.get("expires_at", float("inf")) <= time.time():
             return
+        config = settings()
         if parsed.netloc == "snooze":
-            snooze(db, event_id, 30)
+            snooze(db, event_id, config["snooze_minutes"])
         else:
             db.confirm_review(event_id)
+            if scope != "test-reviews":
+                db.trim_history(config["history_limit"])
     finally:
         db.db.close()
 
@@ -217,59 +254,68 @@ def check_engine(config, force=False):
     folder = engine_folder()
     with exclusive(folder):
         db = Store(folder / "monitor.sqlite")
+        last_success = None
         try:
             errors = []
-            with source_attempt(errors, "engine", engine_releases.URL, db.meta("engine_last_success")):
+            last_success = db.meta("engine_last_success")
+            with source_attempt(errors, "engine", engine_releases.URL, last_success):
                 engine_releases.collect(db, config, force)
             if errors:
                 with db.db:
                     db.set_meta("engine_error", NETWORK_MESSAGE if connection_problem(errors)
                                 else errors[0]["message"])
                     db.set_meta("engine_last_attempt", now())
-            # A scheduler tick with no due scan must not clear the last failure.
-            if errors or not db.meta("engine_error"):
-                notifications.update_health(db, errors)
-            send_issue_reports(db, errors, config)
+            # Only a scan that attempted a source can confirm or clear its failure.
+            confirmed = []
+            if errors or db.meta("engine_last_success") != last_success:
+                confirmed = notifications.update_health(db, errors)
+            if not connection_problem(errors):
+                send_issue_reports(db, confirmed, config)
+            db.trim_history(config.get("history_limit", 50))
         except Exception:
             logging.exception("Could not check Unreal Engine announcements")
             with db.db:
                 db.set_meta("engine_error", "Could not finish the check. See the local log.")
                 db.set_meta("engine_last_attempt", now())
         finally:
-            if any(db.records(reminders=True)):
+            if any(db.records(reminders=True)) or (
+                    config.get("seller") and config.get(compatibility.ENABLED, True)
+                    and db.meta("engine_last_success") != last_success):
                 scheduler("/Run", "/TN", ENGINE_REMINDER_TASK, check=False)
             db.db.close()
 
 
-def create_test_review(kind="new_review"):
+def create_test_review(kind="new_review", config=None):
     if kind not in ("new_review", "new_comment", "engine_release"):
         raise ValueError("Invalid test kind")
     from uuid import uuid4
-    from review_reminder import awaiting_review
+    from review_reminder import awaiting_review, expire_tests
+    config = settings() if config is None else config
+    clock = time.time()
+    available = clock + config.get("test_delay_minutes", 5) * 60
+    expires = available + config.get("test_lifetime_minutes", 60) * 60
     folder = ROOT / "test-reviews"
     folder.mkdir(parents=True, exist_ok=True)
     with exclusive(folder):
         db = Store(folder / "monitor.sqlite", create=True)
         try:
+            expire_tests(db, clock)
             with db.db:
                 if not any(e["kind"] == kind for e in awaiting_review(db)):
                     db.event("test-review-" + uuid4().hex, {
                         "kind": kind, "test": True, "product": "Demo product (TEST)",
+                        "available_at": available, "expires_at": expires,
                         "author": "Sample buyer", "created_at": now(),
                         "message": "A new version of Unreal Engine is available: 99.0 (TEST ONLY).",
                         "version": "99.0", "title": "Unreal Engine release — local test",
-                        "content_html": "<p>This is a local test comment. Close this window to hide it; "
-                                        "it will return in 10 minutes until you select Mark as read.</p>",
+                        "content_html": "<p>This test comment uses your configured reminder settings.</p>",
                         "review": {"authorDisplayName": "Sample buyer", "rating": 5,
                                    "createdAt": now(), "title": "Test review reminder",
-                                   "content": "This is a local test, not a review posted on Fab. "
-                                              "Close this window to test the next reminder in 10 minutes. "
-                                              "Select Mark as read to stop it permanently."}})
-                db.set_meta("last_review_notice", {})
+                                   "content": "This test review uses your configured reminder settings."}})
         finally:
             db.db.close()
-    register_task(TEST_REVIEW_TASK, "--test-reminder", 10,
-                  datetime.now(timezone.utc) + timedelta(minutes=10))
+    register_task(TEST_REVIEW_TASK, "--test-reminder", 5,
+                  datetime.now(timezone.utc) + timedelta(minutes=5))
     scheduler("/Run", "/TN", TEST_REVIEW_TASK)
 
 
@@ -290,28 +336,38 @@ def send_issue_reports(db, errors, config):
         logging.exception("Could not update the public report queue")
 
 
-def check(config, scheduled=False, deliver=True):
+def check(config, scheduled=False, deliver=True, *, on_open=False, retry_only=False):
     seller = config["seller"]
     folder = profile(seller)
     with exclusive(folder):
         db = Store(folder / "monitor.sqlite")
+        started = False
         try:
-            if scheduled and not notifications.due(db.meta("last_started_at"), hours=(config["interval"] - 1) / 60):
-                return db.meta("last_report")
+            if retry_only:
+                retry_at = db.meta("source_error_retry_at")
+                if retry_at is None or time.time() < retry_at:
+                    return None
+            if scheduled or on_open:
+                minutes = 1 if on_open else config["interval"] - 1
+                if not notifications.due(db.meta("last_started_at"), hours=minutes / 60):
+                    return db.meta("last_report")
             with db.db:
                 db.set_meta("last_started_at", now())
                 db.set_meta("checking", now())
-            report = collect(db, seller)
+            started = True
+            report = collect(db, seller, check_compatibility=config.get(compatibility.ENABLED, True))
             report["at"] = now()
-            notifications.update_health(db, report["errors"])
+            confirmed = notifications.update_health(db, report["errors"], quick_recheck=retry_only)
+            db.trim_history(config.get("history_limit", 50))
             repairs.observe(db, report["errors"])
             if deliver:
-                if any(not own_message(e) for e in db.records(reminders=True)):
+                if config.get(compatibility.ENABLED, True) or any(
+                        not own_message(e) for e in db.records(reminders=True)):
                     scheduler("/Run", "/TN", REVIEW_TASK, check=False)
             with db.db:
                 db.set_meta("last_report", report)
-            if deliver:
-                send_issue_reports(db, report["errors"], config)
+            if deliver and not connection_problem(report["errors"]):
+                send_issue_reports(db, confirmed, config)
             # Save reproducible incidents locally so connector fixes can ship with a new installer.
             for row in db.db.execute("SELECT id,value FROM incidents WHERE state='pending' AND active=1"):
                 if not (folder / "incidents" / row["id"] / "incident.json").exists():
@@ -322,6 +378,7 @@ def check(config, scheduled=False, deliver=True):
                          report["products"], report["forums"], len(report["errors"]))
             return report
         finally:
-            with db.db:
-                db.set_meta("checking", None)
+            if started:
+                with db.db:
+                    db.set_meta("checking", None)
             db.db.close()

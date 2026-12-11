@@ -1,0 +1,15 @@
+Fab Watch project code is distributed under the MIT license in FAB-WATCH-MIT.txt.
+
+AndroidX libraries, including WorkManager 2.10.1, are distributed under
+the Apache License, Version 2.0. See APACHE-2.0.txt and the upstream source:
+https://android.googlesource.com/platform/frameworks/support/
+
+Kotlin and kotlinx.coroutines are distributed under the Apache License,
+Version 2.0 by JetBrains s.r.o. and Kotlin Programming Language contributors.
+https://github.com/JetBrains/kotlin
+https://github.com/Kotlin/kotlinx.coroutines
+
+The APK includes code from Google's desugar_jdk_libs 2.1.5. See the upstream
+LICENSE, ASSEMBLY_EXCEPTION and ADDITIONAL_LICENSE_INFO included here.
+Source and build instructions for the desugared library:
+https://github.com/google/desugar_jdk_libs/tree/73170c345e6a762fc6a1f0301bb15218850023ef
